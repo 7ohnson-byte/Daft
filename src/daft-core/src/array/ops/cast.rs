@@ -604,6 +604,10 @@ where
     pub fn cast(&self, dtype: &DataType) -> DaftResult<Series> {
         use daft_schema::media_type::MediaType::*;
         match dtype {
+            DataType::Utf8 => {
+                let url_series = self.physical.get("url")?;
+                Ok(url_series.rename(self.name()))
+            }
             DataType::File(media_type) => match (media_type, T::get_type()) {
                 (Unknown, Unknown) | (Video, Video) | (Audio, Audio) => {
                     Ok(self.clone().into_series())
