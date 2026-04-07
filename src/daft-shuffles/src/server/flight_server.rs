@@ -13,12 +13,11 @@ use tokio::{io::BufReader, sync::Mutex};
 use tonic::{Request, Response, Status, transport::Server};
 
 use super::stream::FlightDataStreamReader;
-use crate::shuffle_cache::ShuffleCache;
+use crate::partition_store::RegisteredFlightPartition;
 
 struct ParsedTicket {
     shuffle_id: u64,
-    partition_idx: usize,
-    cache_ids: Option<Vec<u32>>,
+    partition_ref_id: u64,
 }
 
 impl ParsedTicket {
@@ -26,44 +25,30 @@ impl ParsedTicket {
         let ticket_str = String::from_utf8(ticket.ticket.to_vec())
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
-        // Ticket format: "shuffle_id:partition_idx:cache_ids" where cache_ids is comma-separated list of u32s
-        let parts: Vec<&str> = ticket_str.splitn(3, ':').collect();
+        let parts: Vec<&str> = ticket_str.splitn(2, ':').collect();
         if parts.len() < 2 {
             return Err(Status::invalid_argument(
-                "Invalid ticket format. Expected 'shuffle_id:partition_idx' or 'shuffle_id:partition_idx:cache_ids'",
+                "Invalid ticket format. Expected 'shuffle_id:partition_ref_id'",
             ));
         }
 
         let shuffle_id = parts[0]
             .parse::<u64>()
             .map_err(|e| Status::invalid_argument(format!("Invalid shuffle id: {}", e)))?;
-        let partition_idx = parts[1]
-            .parse::<usize>()
-            .map_err(|e| Status::invalid_argument(format!("Invalid partition index: {}", e)))?;
-
-        // Parse cache_ids if provided (third part of ticket)
-        let cache_ids: Option<Vec<u32>> = if parts.len() == 3 && !parts[2].is_empty() {
-            let ids = parts[2]
-                .split(',')
-                .map(|id| id.parse::<u32>())
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| Status::invalid_argument(format!("Invalid cache id: {}", e)))?;
-            Some(ids)
-        } else {
-            None
-        };
+        let partition_ref_id = parts[1]
+            .parse::<u64>()
+            .map_err(|e| Status::invalid_argument(format!("Invalid partition ref id: {}", e)))?;
 
         Ok(Self {
             shuffle_id,
-            partition_idx,
-            cache_ids,
+            partition_ref_id,
         })
     }
 }
 
 #[derive(Clone, Default)]
 pub struct ShuffleFlightServer {
-    shuffle_caches: Arc<Mutex<HashMap<u64, Vec<Arc<ShuffleCache>>>>>,
+    shuffle_partitions: Arc<Mutex<HashMap<u64, HashMap<u64, RegisteredFlightPartition>>>>,
 }
 
 impl ShuffleFlightServer {
@@ -72,19 +57,29 @@ impl ShuffleFlightServer {
         Self::default()
     }
 
-    pub async fn register_shuffle_cache(
+    pub async fn register_shuffle_partitions(
         &self,
         shuffle_id: u64,
-        cache: Arc<ShuffleCache>,
+        partitions: Vec<RegisteredFlightPartition>,
     ) -> DaftResult<()> {
-        let mut caches = self.shuffle_caches.lock().await;
-        caches.entry(shuffle_id).or_insert(Vec::new()).push(cache);
+        let mut shuffle_partitions = self.shuffle_partitions.lock().await;
+        let partition_map = shuffle_partitions.entry(shuffle_id).or_default();
+        for partition in partitions {
+            partition_map.insert(partition.partition_ref_id, partition);
+        }
         Ok(())
     }
 
-    async fn get_shuffle_caches(&self, shuffle_id: u64) -> Option<Vec<Arc<ShuffleCache>>> {
-        let caches = self.shuffle_caches.lock().await;
-        caches.get(&shuffle_id).cloned()
+    async fn get_shuffle_partition(
+        &self,
+        shuffle_id: u64,
+        partition_ref_id: u64,
+    ) -> Option<RegisteredFlightPartition> {
+        let partitions = self.shuffle_partitions.lock().await;
+        partitions
+            .get(&shuffle_id)
+            .and_then(|shuffle_partitions| shuffle_partitions.get(&partition_ref_id))
+            .cloned()
     }
 }
 
@@ -145,62 +140,35 @@ impl FlightService for ShuffleFlightServer {
         let ticket = request.into_inner();
         let ticket = ParsedTicket::from_ticket(&ticket)?;
 
-        let shuffle_caches = self
-            .get_shuffle_caches(ticket.shuffle_id)
+        let partition = self
+            .get_shuffle_partition(ticket.shuffle_id, ticket.partition_ref_id)
             .await
             .ok_or_else(|| {
                 Status::not_found(format!(
-                    "Shuffle cache not found for id: {}",
-                    ticket.shuffle_id
+                    "Shuffle partition ref not found for shuffle {} ref {}",
+                    ticket.shuffle_id, ticket.partition_ref_id
                 ))
             })?;
 
-        // Filter caches by cache_ids if provided
-        let filtered_caches: Vec<_> = if let Some(ref ids) = ticket.cache_ids {
-            shuffle_caches
-                .iter()
-                .filter(|cache| {
-                    // Parse cache_id from cache and check if it's in the requested ids
-                    cache
-                        .cache_id()
-                        .parse::<u32>()
-                        .map(|cache_id| ids.contains(&cache_id))
-                        .unwrap_or(false)
-                })
-                .cloned()
-                .collect()
+        let flight_data_stream = if let Some(file_path) = partition.file_path.clone() {
+            let file = tokio::fs::File::open(file_path)
+                .await
+                .map_err(|e| Status::internal(format!("Error opening file: {}", e)))?;
+            let reader = FlightDataStreamReader::try_new(BufReader::new(file))
+                .await
+                .map_err(|e| {
+                    Status::internal(format!("Error creating flight data reader: {}", e))
+                })?;
+            reader
+                .into_stream()
+                .map_err(|e| Status::internal(e.to_string()))
+                .boxed()
         } else {
-            shuffle_caches
+            futures::stream::empty::<Result<FlightData, Status>>().boxed()
         };
 
-        let file_paths = filtered_caches
-            .iter()
-            .flat_map(|cache| cache.file_paths_for_partition(ticket.partition_idx))
-            .collect::<Vec<_>>();
-
-        let file_path_stream = futures::stream::iter(file_paths);
-        let flight_data_stream = file_path_stream
-            .then(|file_path| async move {
-                let file = tokio::fs::File::open(file_path)
-                    .await
-                    .map_err(|e| Status::internal(format!("Error opening file: {}", e)))?;
-                let reader = FlightDataStreamReader::try_new(BufReader::new(file))
-                    .await
-                    .map_err(|e| {
-                        Status::internal(format!("Error creating flight data reader: {}", e))
-                    })?;
-                Ok::<_, Status>(
-                    reader
-                        .into_stream()
-                        .map_err(|e| Status::internal(e.to_string())),
-                )
-            })
-            .try_flatten();
-
-        let schema = filtered_caches
-            .first()
-            .expect("Expected at least one cache")
-            .schema()
+        let schema = partition
+            .schema
             .to_arrow()
             .map_err(|e| Status::internal(format!("Error converting schema to arrow: {}", e)))?;
 

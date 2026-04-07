@@ -1,15 +1,12 @@
-use std::{
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
-};
+use std::sync::Arc;
 
-use arrow_flight::{Ticket, client::FlightClient, decode::FlightRecordBatchStream};
+use arrow_flight::{Ticket, client::FlightClient};
 use common_error::{DaftError, DaftResult};
 use daft_core::{prelude::SchemaRef, series::Series};
+use daft_micropartition::MicroPartition;
 use daft_recordbatch::RecordBatch;
 use daft_schema::field::FieldRef;
-use futures::{FutureExt, Stream, StreamExt};
+use futures::StreamExt;
 use tonic::transport::Endpoint;
 
 #[allow(clippy::large_enum_variant)]
@@ -53,84 +50,46 @@ impl ShuffleFlightClient {
     }
 
     /// Get a stream of RecordBatches from a remote shuffle server
-    /// Note, this function should not take long, since the actual data transfer is done in the stream.
     pub async fn get_partition(
         &mut self,
         shuffle_id: u64,
-        partition_idx: usize,
-        cache_ids: &[u32],
+        partition_ref_id: u64,
         schema: SchemaRef,
-    ) -> DaftResult<FlightRecordBatchStreamToDaftRecordBatchStream> {
-        let cache_ids_str = cache_ids
-            .iter()
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let ticket = Ticket::new(format!(
-            "{}:{}:{}",
-            shuffle_id, partition_idx, cache_ids_str
-        ));
+    ) -> DaftResult<MicroPartition> {
+        let ticket = Ticket::new(format!("{}:{}", shuffle_id, partition_ref_id));
         let (address, client) = self.connect().await?;
-        let stream = client.do_get(ticket).await.map_err(|e| {
+        let mut stream = client.do_get(ticket).await.map_err(|e| {
             DaftError::External(
                 format!(
-                    "Error fetching partition: {} from shuffle {} at {} with cache_ids [{}]. {}",
-                    partition_idx, shuffle_id, address, cache_ids_str, e
+                    "Error fetching partition ref {} from shuffle {} at {}. {}",
+                    partition_ref_id, shuffle_id, address, e
                 )
                 .into(),
             )
         })?;
-        Ok(FlightRecordBatchStreamToDaftRecordBatchStream {
-            stream,
-            done: false,
-            schema: schema.clone(),
-            fields: schema
-                .fields()
+        let fields: Vec<FieldRef> = schema
+            .fields()
+            .iter()
+            .map(|field| Arc::new(field.clone()))
+            .collect();
+        let mut record_batches = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch.map_err(|e| DaftError::External(e.to_string().into()))?;
+            let columns = fields
                 .iter()
-                .map(|f| Arc::new(f.clone()))
-                .collect(),
-        })
-    }
-}
-
-pub struct FlightRecordBatchStreamToDaftRecordBatchStream {
-    stream: FlightRecordBatchStream,
-    done: bool,
-    schema: SchemaRef,
-    fields: Vec<FieldRef>,
-}
-
-impl Stream for FlightRecordBatchStreamToDaftRecordBatchStream {
-    type Item = DaftResult<RecordBatch>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-
-        if this.done {
-            return Poll::Ready(None);
+                .zip(batch.columns())
+                .map(|(field, array)| Series::from_arrow(field.clone(), array.clone()))
+                .collect::<DaftResult<Vec<_>>>()?;
+            record_batches.push(RecordBatch::new_with_size(
+                schema.clone(),
+                columns,
+                batch.num_rows(),
+            )?);
         }
-
-        let batch = this.stream.next().poll_unpin(cx);
-        match batch {
-            Poll::Ready(Some(Ok(batch))) => {
-                let columns = this
-                    .fields
-                    .iter()
-                    .zip(batch.columns())
-                    .map(|(field, array)| Series::from_arrow(field.clone(), array.clone()))
-                    .collect::<DaftResult<Vec<_>>>()?;
-                let rb =
-                    RecordBatch::new_with_size(this.schema.clone(), columns, batch.num_rows())?;
-                Poll::Ready(Some(Ok(rb)))
-            }
-            Poll::Ready(Some(Err(e))) => {
-                Poll::Ready(Some(Err(DaftError::External(e.to_string().into()))))
-            }
-            Poll::Ready(None) => {
-                this.done = true;
-                Poll::Ready(None)
-            }
-            Poll::Pending => Poll::Pending,
-        }
+        Ok(MicroPartition::new_loaded(
+            schema,
+            Arc::new(record_batches),
+            None,
+        ))
     }
 }

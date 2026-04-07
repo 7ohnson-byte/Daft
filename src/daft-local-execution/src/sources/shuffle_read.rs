@@ -10,10 +10,10 @@ use common_metrics::ops::NodeType;
 use common_runtime::{JoinSet, combine_stream, get_compute_pool_num_threads, get_io_runtime};
 use daft_core::prelude::SchemaRef;
 use daft_io::IOStatsRef;
-use daft_local_plan::{FlightShuffleReadInput, InputId};
+use daft_local_plan::{FlightShufflePartitionRef, FlightShuffleReadInput, InputId};
 use daft_micropartition::MicroPartition;
 use daft_shuffles::{client::FlightClientManager, server::flight_server::ShuffleFlightServer};
-use futures::{FutureExt, StreamExt, stream::BoxStream};
+use futures::{FutureExt, StreamExt};
 use tracing::instrument;
 
 use super::source::{Source, SourceStream};
@@ -25,7 +25,6 @@ use crate::{
 pub struct ShuffleReadSource {
     receiver: UnboundedReceiver<(InputId, Vec<FlightShuffleReadInput>)>,
     shuffle_id: u64,
-    server_cache_mapping: HashMap<String, Vec<u32>>,
     schema: SchemaRef,
     num_parallel_tasks: usize,
     _local_server: Arc<ShuffleFlightServer>,
@@ -35,7 +34,6 @@ impl ShuffleReadSource {
     pub fn new(
         receiver: UnboundedReceiver<(InputId, Vec<FlightShuffleReadInput>)>,
         shuffle_id: u64,
-        server_cache_mapping: HashMap<String, Vec<u32>>,
         schema: SchemaRef,
         cfg: &DaftExecutionConfig,
         local_server: Arc<ShuffleFlightServer>,
@@ -49,7 +47,6 @@ impl ShuffleReadSource {
         Self {
             receiver,
             shuffle_id,
-            server_cache_mapping,
             schema,
             num_parallel_tasks,
             _local_server: local_server,
@@ -62,9 +59,6 @@ impl ShuffleReadSource {
     ) -> common_runtime::RuntimeTask<DaftResult<()>> {
         let mut receiver = self.receiver;
         let num_parallel_tasks = self.num_parallel_tasks;
-        let shuffle_id = self.shuffle_id;
-        let schema = self.schema.clone();
-        let server_cache_mapping = self.server_cache_mapping;
 
         let io_runtime = get_io_runtime(true);
         io_runtime.spawn(async move {
@@ -76,17 +70,14 @@ impl ShuffleReadSource {
 
             while !receiver_exhausted || !pending_tasks.is_empty() || !task_set.is_empty() {
                 while task_set.len() < num_parallel_tasks && let Some((input_id, input)) = pending_tasks.pop_front() {
-                    let stream = client_manager
-                        .fetch_partition(
-                            shuffle_id,
-                            input.partition_idx,
-                            &server_cache_mapping,
-                            schema.clone(),
-                        )
-                        .await?;
-                    task_set.spawn(forward_partition_stream(
-                        stream,
-                        schema.clone(),
+                    let partitions = fetch_partition_refs(
+                        &mut client_manager,
+                        &input.refs,
+                        self.schema.clone(),
+                    )
+                    .await?;
+                    task_set.spawn(forward_partitions(
+                        partitions,
                         output_sender.clone(),
                         input_id,
                     ));
@@ -96,7 +87,7 @@ impl ShuffleReadSource {
                     recv_result = receiver.recv(), if !receiver_exhausted => {
                         match recv_result {
                             Some((input_id, inputs)) if inputs.is_empty() => {
-                                let empty = MicroPartition::empty(Some(schema.clone()));
+                                let empty = MicroPartition::empty(Some(self.schema.clone()));
                                 if output_sender.send(PipelineMessage::Morsel {
                                     input_id,
                                     partition: empty,
@@ -143,23 +134,57 @@ impl ShuffleReadSource {
     }
 }
 
-async fn forward_partition_stream(
-    mut stream: BoxStream<'static, DaftResult<daft_recordbatch::RecordBatch>>,
+async fn fetch_partition_refs(
+    client_manager: &mut FlightClientManager,
+    refs: &[FlightShufflePartitionRef],
     schema: SchemaRef,
+) -> DaftResult<Vec<MicroPartition>> {
+    if refs.is_empty() {
+        return Ok(vec![MicroPartition::empty(Some(schema))]);
+    }
+
+    let mut refs_by_server: HashMap<&str, Vec<&FlightShufflePartitionRef>> = HashMap::new();
+    for partition_ref in refs {
+        refs_by_server
+            .entry(partition_ref.server_address.as_str())
+            .or_default()
+            .push(partition_ref);
+    }
+
+    let mut partitions = Vec::with_capacity(refs.len());
+    for (server_address, server_refs) in refs_by_server {
+        for partition_ref in server_refs {
+            partitions.push(
+                client_manager
+                    .fetch_partition(
+                        partition_ref.shuffle_id,
+                        server_address,
+                        partition_ref.partition_ref_id,
+                        schema.clone(),
+                    )
+                    .await?,
+            );
+        }
+    }
+
+    Ok(partitions)
+}
+
+async fn forward_partitions(
+    partitions: Vec<MicroPartition>,
     sender: Sender<PipelineMessage>,
     input_id: InputId,
 ) -> DaftResult<InputId> {
-    while let Some(batch) = stream.next().await {
-        let mp = MicroPartition::new_loaded(schema.clone(), vec![batch?].into(), None);
+    for partition in partitions {
         if sender
             .send(PipelineMessage::Morsel {
                 input_id,
-                partition: mp,
+                partition,
             })
             .await
             .is_err()
         {
-            break;
+            return Ok(input_id);
         }
     }
     Ok(input_id)
