@@ -5,9 +5,12 @@ use arrow_flight::{
     HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaAsIpc, SchemaResult, Ticket,
     flight_service_server::{FlightService, FlightServiceServer},
 };
-use arrow_ipc::writer::IpcWriteOptions;
+use arrow_ipc::{
+    MessageArgs, MessageHeader, MetadataVersion, finish_message_buffer, writer::IpcWriteOptions,
+};
 use common_error::{DaftError, DaftResult};
 use common_runtime::RuntimeTask;
+use flatbuffers::FlatBufferBuilder;
 use futures::{Stream, StreamExt, TryStreamExt};
 use tokio::{io::BufReader, sync::Mutex};
 use tonic::{Request, Response, Status, transport::Server};
@@ -17,7 +20,7 @@ use crate::partition_store::RegisteredFlightPartition;
 
 struct ParsedTicket {
     shuffle_id: u64,
-    partition_ref_id: u64,
+    partition_ref_ids: Vec<u64>,
 }
 
 impl ParsedTicket {
@@ -28,21 +31,52 @@ impl ParsedTicket {
         let parts: Vec<&str> = ticket_str.splitn(2, ':').collect();
         if parts.len() < 2 {
             return Err(Status::invalid_argument(
-                "Invalid ticket format. Expected 'shuffle_id:partition_ref_id'",
+                "Invalid ticket format. Expected 'shuffle_id:partition_ref_ids'",
             ));
         }
 
         let shuffle_id = parts[0]
             .parse::<u64>()
             .map_err(|e| Status::invalid_argument(format!("Invalid shuffle id: {}", e)))?;
-        let partition_ref_id = parts[1]
-            .parse::<u64>()
-            .map_err(|e| Status::invalid_argument(format!("Invalid partition ref id: {}", e)))?;
+        let partition_ref_ids = parts[1]
+            .split(',')
+            .filter(|id| !id.is_empty())
+            .map(|id| {
+                id.parse::<u64>().map_err(|e| {
+                    Status::invalid_argument(format!("Invalid partition ref id: {}", e))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if partition_ref_ids.is_empty() {
+            return Err(Status::invalid_argument(
+                "At least one partition ref id must be provided",
+            ));
+        }
 
         Ok(Self {
             shuffle_id,
-            partition_ref_id,
+            partition_ref_ids,
         })
+    }
+}
+
+fn partition_boundary_flight_data(partition_ref_id: u64) -> FlightData {
+    let mut builder = FlatBufferBuilder::new();
+    let message = arrow_ipc::Message::create(
+        &mut builder,
+        &MessageArgs {
+            version: MetadataVersion::V5,
+            header_type: MessageHeader::NONE,
+            header: None,
+            bodyLength: 0,
+            custom_metadata: None,
+        },
+    );
+    finish_message_buffer(&mut builder, message);
+    FlightData {
+        data_header: builder.finished_data().to_vec().into(),
+        app_metadata: format!("partition_ref_id:{partition_ref_id}").into(),
+        ..Default::default()
     }
 }
 
@@ -70,16 +104,17 @@ impl ShuffleFlightServer {
         Ok(())
     }
 
-    async fn get_shuffle_partition(
+    async fn get_shuffle_partitions(
         &self,
         shuffle_id: u64,
-        partition_ref_id: u64,
-    ) -> Option<RegisteredFlightPartition> {
+        partition_ref_ids: &[u64],
+    ) -> Option<Vec<RegisteredFlightPartition>> {
         let partitions = self.shuffle_partitions.lock().await;
-        partitions
-            .get(&shuffle_id)
-            .and_then(|shuffle_partitions| shuffle_partitions.get(&partition_ref_id))
-            .cloned()
+        let shuffle_partitions = partitions.get(&shuffle_id)?;
+        partition_ref_ids
+            .iter()
+            .map(|partition_ref_id| shuffle_partitions.get(partition_ref_id).cloned())
+            .collect()
     }
 }
 
@@ -140,42 +175,54 @@ impl FlightService for ShuffleFlightServer {
         let ticket = request.into_inner();
         let ticket = ParsedTicket::from_ticket(&ticket)?;
 
-        let partition = self
-            .get_shuffle_partition(ticket.shuffle_id, ticket.partition_ref_id)
+        let partitions = self
+            .get_shuffle_partitions(ticket.shuffle_id, &ticket.partition_ref_ids)
             .await
             .ok_or_else(|| {
                 Status::not_found(format!(
-                    "Shuffle partition ref not found for shuffle {} ref {}",
-                    ticket.shuffle_id, ticket.partition_ref_id
+                    "Shuffle partition refs not found for shuffle {} refs {:?}",
+                    ticket.shuffle_id, ticket.partition_ref_ids
                 ))
             })?;
 
-        let flight_data_stream = if let Some(file_path) = partition.file_path.clone() {
-            let file = tokio::fs::File::open(file_path)
-                .await
-                .map_err(|e| Status::internal(format!("Error opening file: {}", e)))?;
-            let reader = FlightDataStreamReader::try_new(BufReader::new(file))
-                .await
-                .map_err(|e| {
-                    Status::internal(format!("Error creating flight data reader: {}", e))
-                })?;
-            reader
-                .into_stream()
-                .map_err(|e| Status::internal(e.to_string()))
-                .boxed()
-        } else {
-            futures::stream::empty::<Result<FlightData, Status>>().boxed()
-        };
-
-        let schema = partition
+        let schema = partitions
+            .first()
+            .expect("expected at least one shuffle partition")
             .schema
             .to_arrow()
             .map_err(|e| Status::internal(format!("Error converting schema to arrow: {}", e)))?;
 
+        let partition_stream = futures::stream::iter(partitions)
+            .then(|partition| async move {
+                let boundary_stream = futures::stream::once(async move {
+                    Ok::<_, Status>(partition_boundary_flight_data(partition.partition_ref_id))
+                });
+
+                let data_stream = if let Some(file_path) = partition.file_path.clone() {
+                    let file = tokio::fs::File::open(file_path)
+                        .await
+                        .map_err(|e| Status::internal(format!("Error opening file: {}", e)))?;
+                    let reader = FlightDataStreamReader::try_new(BufReader::new(file))
+                        .await
+                        .map_err(|e| {
+                            Status::internal(format!("Error creating flight data reader: {}", e))
+                        })?;
+                    reader
+                        .into_stream()
+                        .map_err(|e| Status::internal(e.to_string()))
+                        .boxed()
+                } else {
+                    futures::stream::empty::<Result<FlightData, Status>>().boxed()
+                };
+
+                Ok::<_, Status>(boundary_stream.chain(data_stream).boxed())
+            })
+            .try_flatten();
+
         let options = IpcWriteOptions::default();
         let flight_schema = SchemaAsIpc::new(&schema, &options).into();
         let flight_data =
-            futures::stream::once(async { Ok(flight_schema) }).chain(flight_data_stream);
+            futures::stream::once(async { Ok(flight_schema) }).chain(partition_stream);
 
         Ok(Response::new(Box::pin(flight_data)))
     }

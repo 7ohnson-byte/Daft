@@ -1,43 +1,56 @@
 pub mod flight_client;
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use common_error::DaftResult;
 use daft_core::prelude::SchemaRef;
 use daft_micropartition::MicroPartition;
+use futures::stream::BoxStream;
+use tokio::sync::Mutex;
 
 use crate::client::flight_client::ShuffleFlightClient;
 
+#[derive(Clone)]
 pub struct FlightClientManager {
-    clients: HashMap<String, ShuffleFlightClient>,
+    clients: Arc<Mutex<HashMap<String, Arc<Mutex<ShuffleFlightClient>>>>>,
 }
 
 impl FlightClientManager {
     pub fn new() -> Self {
-        Self {
-            clients: HashMap::new(),
-        }
+        Self::default()
     }
 
-    pub async fn fetch_partition(
-        &mut self,
+    pub async fn fetch_partitions(
+        &self,
         shuffle_id: u64,
         server_address: &str,
-        partition_ref_id: u64,
+        partition_ref_ids: &[u64],
         schema: SchemaRef,
-    ) -> DaftResult<MicroPartition> {
-        let client = self
-            .clients
-            .entry(server_address.to_string())
-            .or_insert_with(|| ShuffleFlightClient::new(server_address.to_string()));
+    ) -> DaftResult<BoxStream<'static, DaftResult<MicroPartition>>> {
+        let client = {
+            let mut clients = self.clients.lock().await;
+            clients
+                .entry(server_address.to_string())
+                .or_insert_with(|| {
+                    Arc::new(Mutex::new(ShuffleFlightClient::new(
+                        server_address.to_string(),
+                    )))
+                })
+                .clone()
+        };
+
         client
-            .get_partition(shuffle_id, partition_ref_id, schema)
+            .lock()
+            .await
+            .get_partitions(shuffle_id, partition_ref_ids, schema)
             .await
     }
 }
 
 impl Default for FlightClientManager {
     fn default() -> Self {
-        Self::new()
+        Self {
+            clients: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 }

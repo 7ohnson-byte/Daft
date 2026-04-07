@@ -13,7 +13,7 @@ use daft_io::IOStatsRef;
 use daft_local_plan::{FlightShufflePartitionRef, FlightShuffleReadInput, InputId};
 use daft_micropartition::MicroPartition;
 use daft_shuffles::{client::FlightClientManager, server::flight_server::ShuffleFlightServer};
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, StreamExt, stream::BoxStream};
 use tracing::instrument;
 
 use super::source::{Source, SourceStream};
@@ -62,7 +62,7 @@ impl ShuffleReadSource {
 
         let io_runtime = get_io_runtime(true);
         io_runtime.spawn(async move {
-            let mut client_manager = FlightClientManager::new();
+            let client_manager = FlightClientManager::new();
             let mut task_set = JoinSet::new();
             let mut pending_tasks: VecDeque<(InputId, FlightShuffleReadInput)> = VecDeque::new();
             let mut input_id_pending_counts: HashMap<InputId, usize> = HashMap::new();
@@ -70,14 +70,10 @@ impl ShuffleReadSource {
 
             while !receiver_exhausted || !pending_tasks.is_empty() || !task_set.is_empty() {
                 while task_set.len() < num_parallel_tasks && let Some((input_id, input)) = pending_tasks.pop_front() {
-                    let partitions = fetch_partition_refs(
-                        &mut client_manager,
-                        &input.refs,
+                    task_set.spawn(forward_partition_refs(
+                        client_manager.clone(),
+                        input.refs,
                         self.schema.clone(),
-                    )
-                    .await?;
-                    task_set.spawn(forward_partitions(
-                        partitions,
                         output_sender.clone(),
                         input_id,
                     ));
@@ -135,12 +131,14 @@ impl ShuffleReadSource {
 }
 
 async fn fetch_partition_refs(
-    client_manager: &mut FlightClientManager,
+    client_manager: FlightClientManager,
     refs: &[FlightShufflePartitionRef],
     schema: SchemaRef,
-) -> DaftResult<Vec<MicroPartition>> {
+) -> DaftResult<BoxStream<'static, DaftResult<MicroPartition>>> {
     if refs.is_empty() {
-        return Ok(vec![MicroPartition::empty(Some(schema))]);
+        return Ok(
+            futures::stream::once(async move { Ok(MicroPartition::empty(Some(schema))) }).boxed(),
+        );
     }
 
     let mut refs_by_server: HashMap<&str, Vec<&FlightShufflePartitionRef>> = HashMap::new();
@@ -151,31 +149,42 @@ async fn fetch_partition_refs(
             .push(partition_ref);
     }
 
-    let mut partitions = Vec::with_capacity(refs.len());
-    for (server_address, server_refs) in refs_by_server {
-        for partition_ref in server_refs {
-            partitions.push(
+    let fetches = refs_by_server
+        .into_iter()
+        .map(|(server_address, server_refs)| {
+            let client_manager = client_manager.clone();
+            let schema = schema.clone();
+            let partition_ref_ids = server_refs
+                .iter()
+                .map(|partition_ref| partition_ref.partition_ref_id)
+                .collect::<Vec<_>>();
+            let shuffle_id = server_refs
+                .first()
+                .expect("expected at least one partition ref")
+                .shuffle_id;
+            let server_address = server_address.to_string();
+            async move {
                 client_manager
-                    .fetch_partition(
-                        partition_ref.shuffle_id,
-                        server_address,
-                        partition_ref.partition_ref_id,
-                        schema.clone(),
-                    )
-                    .await?,
-            );
-        }
-    }
+                    .fetch_partitions(shuffle_id, &server_address, &partition_ref_ids, schema)
+                    .await
+            }
+        })
+        .collect::<Vec<_>>();
+    let streams = futures::future::try_join_all(fetches).await?;
 
-    Ok(partitions)
+    Ok(futures::stream::select_all(streams).boxed())
 }
 
-async fn forward_partitions(
-    partitions: Vec<MicroPartition>,
+async fn forward_partition_refs(
+    client_manager: FlightClientManager,
+    refs: Vec<FlightShufflePartitionRef>,
+    schema: SchemaRef,
     sender: Sender<PipelineMessage>,
     input_id: InputId,
 ) -> DaftResult<InputId> {
-    for partition in partitions {
+    let mut partitions = fetch_partition_refs(client_manager, &refs, schema).await?;
+    while let Some(partition) = partitions.next().await {
+        let partition = partition?;
         if sender
             .send(PipelineMessage::Morsel {
                 input_id,
